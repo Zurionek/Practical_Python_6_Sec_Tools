@@ -1,0 +1,68 @@
+Opis działania skryptu task-public.py
+
+Kod ten tworzy serwer, który "ukrywa" flagę za mechanizmem wymagającym od klienta połączenia się z czterema różnymi portami w ściśle określonej kolejności.
+
+### 1. Inicjalizacja i zmienne globalne
+
+Na początku kodu definiowane są globalne ustawienia i struktury danych:
+
+*   **`FLAG`**: Zmienna przechowująca flagę, którą serwer ma wysłać po pomyślnym ukończeniu sekwencji.
+*   **`CLEANUP_INTERVAL` i `IP_TTL`**: Ustawienia dla mechanizmu "sprzątającego". Co 30 sekund (`CLEANUP_INTERVAL`), serwer będzie sprawdzał, czy jacyś klienci nie byli aktywni przez 10 minut (`IP_TTL`), i usuwał ich z pamięci.
+*   **`CloseConnectionRequest`**: Specjalny, niestandardowy wyjątek używany do eleganckiego przerywania i zamykania połączenia, gdy dalsza komunikacja nie jest potrzebna.
+*   **`client_ips = {}`**: Kluczowa struktura danych – słownik, który będzie przechowywał postęp każdego klienta. Kluczem jest adres IP klienta, a wartością jest kolejny słownik z informacjami (np. jakiego następnego kroku serwer oczekuje).
+*   **`client_ips_lock = threading.Lock()`**: Blokada (lock), która chroni słownik `client_ips` przed jednoczesnym dostępem przez wiele wątków. Jest to absolutnie kluczowe dla poprawnego działania serwera.
+
+### 2. Funkcja `cleanup_client_ips()` (Wątek "sprzątający")
+
+Ta funkcja działa w nieskończonej pętli w osobnym wątku w tle.
+
+1.  **Czeka**: Usypia na `CLEANUP_INTERVAL` (30 sekund).
+2.  **Blokuje dostęp**: Zdobywa blokadę `client_ips_lock`, aby nikt inny nie mógł w tym czasie modyfikować słownika `client_ips`.
+3.  **Sprawdza wpisy**: Iteruje po wszystkich zapamiętanych adresach IP. Jeśli od ostatniej aktywności danego klienta minęło więcej niż `IP_TTL` (600 sekund), jego adres IP jest dodawany do listy do usunięcia.
+4.  **Usuwa nieaktywnych**: Usuwa wszystkie "przeterminowane" wpisy z `client_ips`.
+5.  **Zwalnia blokadę**: Umożliwia innym wątkom ponowny dostęp do słownika.
+
+### 3. Funkcja `conn_handler()` (Obsługa pojedynczego połączenia)
+
+To serce logiki serwera. Ta funkcja jest wykonywana w osobnym wątku dla każdego klienta, który się połączy.
+
+1.  **Sprawdzenie hasła**:
+    *   Serwer czeka do 3 sekund na otrzymanie 7 bajtów danych od klienta.
+    *   Sprawdza, czy otrzymane dane to `b"LetMeIn"`. Jeśli nie, rzuca wyjątek `CloseConnectionRequest`, co kończy obsługę tego połączenia.
+
+2.  **Dostęp do współdzielonych danych**:
+    *   Zdobywa blokadę `client_ips_lock`, aby bezpiecznie pracować na słowniku `client_ips`.
+
+3.  **Weryfikacja postępu klienta**:
+    *   **Nowy klient**: Jeśli adresu IP klienta nie ma w słowniku `client_ips`:
+        *   Serwer sprawdza, czy to połączenie ma numer porządkowy (`ordinal_number`) równy `0`. Jeśli nie, odsyła błąd `"wrong order"` i zamyka połączenie. To wymusza rozpoczęcie sekwencji od portu z numerem `0`.
+        *   Jeśli numer to `0`, tworzy nowy wpis dla tego klienta w `client_ips` i ustawia, że następnym oczekiwanym krokiem jest `1`.
+    *   **Istniejący klient**: Jeśli adres IP klienta już jest w słowniku:
+        *   Serwer sprawdza, czy numer porządkowy bieżącego połączenia jest zgodny z zapisanym `info["next"]`.
+        *   **Błędna kolejność**: Jeśli numery się nie zgadzają, serwer usuwa postęp klienta, odsyła błąd `"wrong order"` i zamyka połączenie.
+        *   **Poprawna kolejność**: Jeśli numer się zgadza:
+            *   **Ostatni krok (`ordinal_number == 3`)**: Serwer odsyła gratulacje wraz z **flagą**, usuwa postęp klienta i zamyka połączenie.
+            *   **Kroki pośrednie (0, 1, 2)**: Serwer aktualizuje `info["next"]` na następny numer w sekwencji, odświeża znacznik czasu aktywności i odsyła klientowi numer porządkowy, który właśnie obsłużył.
+
+4.  **Zakończenie i sprzątanie**:
+    *   Blok `try...except` łapie wszystkie spodziewane błędy (timeout, zerwanie połączenia, `CloseConnectionRequest`) i po prostu kończy działanie, nie drukując błędów na konsoli serwera.
+    *   Na końcu serwer próbuje poprawnie zamknąć połączenie (`shutdown` i `close`).
+
+### 4. Funkcja `listen_on_port()` (Nasłuchiwanie na porcie)
+
+Ta funkcja jest szablonem do uruchomienia serwera na jednym, konkretnym porcie.
+
+1.  **Tworzy gniazdo (socket)** i konfiguruje je tak, aby można było natychmiast ponownie użyć tego samego portu po zamknięciu serwera.
+2.  **Wiąże (bind)** gniazdo z podanym portem i adresem `0.0.0.0` (co oznacza, że będzie akceptować połączenia z każdego interfejsu sieciowego).
+3.  **Wchodzi w tryb nasłuchiwania (`listen`)**.
+4.  **Akceptuje połączenia w pętli**: W nieskończonej pętli `while True` czeka na nowe połączenia (`s.accept()`).
+5.  **Tworzy wątek**: Dla każdego zaakceptowanego połączenia, tworzy i uruchamia nowy wątek, który będzie wykonywał funkcję `conn_handler`. Dzięki temu serwer może obsługiwać wielu klientów jednocześnie, a główna pętla nasłuchująca nie jest blokowana.
+
+### 5. Główny blok programu (`if __name__ == "__main__":`)
+
+To jest punkt startowy całego skryptu.
+
+1.  **Definiuje `ports_ordinals`**: Jest to lista par `(port, numer_porządkowy)`. Porty są celowo ukryte (`???`), ponieważ zadaniem klienta jest ich odnalezienie.
+2.  **Uruchamia serwery**: W pętli, dla każdej pary `(port, numer)` z listy, tworzy i uruchamia osobny wątek wykonujący `listen_on_port`. W efekcie powstają cztery niezależne "mini-serwery", każdy nasłuchujący na innym porcie i obsługujący inny krok sekwencji.
+3.  **Uruchamia "sprzątacza"**: Tworzy i uruchamia wątek dla funkcji `cleanup_client_ips`.
+4.  **Czeka w nieskończoność**: Ostatnia pętla `for t in threads: t.join()` sprawia, że główny wątek programu czeka na zakończenie wątków nasłuchujących. Ponieważ te wątki działają w nieskończonych pętlach, nigdy się nie zakończą, co skutecznie utrzymuje serwer przy życiu.
